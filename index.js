@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * MODULE: index.js
+ * MODULE: index.js Hi 
  * No Change
  * PURPOSE: The main boot file and entry point for the UVS Discord Bot. 
  *          Handles Discord client initialization, registers slash commands, 
