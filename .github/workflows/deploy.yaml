@@ -1,0 +1,24 @@
+
+name: Deploy .uvs
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: cp ~/bots/.uvs/.env .env
+
+      - run: |
+          export NVM_DIR="$HOME/.nvm"
+          [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+
+          npm ci --omit=dev
+
+          pm2 restart .uvs || pm2 start index.js --name .uvs
+
+          pm2 save
