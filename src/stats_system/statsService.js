@@ -213,10 +213,18 @@ async function applyRunStats(playerId, ocr, client) {
 
   if (updError) throw updError;
 
+  const { data: player } = await supabase
+    .from("players")
+    .select("guild_id")
+    .eq("id", playerId)
+    .single();
+
   // 2. INSERT RUN AND CHECK FOR ERROR (Fixes silent failure)
   const { error: runError } = await supabase.from("runs").insert({
     player_id: playerId,
+    guild_id: player?.guild_id || null,
     image_hash: ocr.image_hash,
+    job_fingerprint: ocr.job_fingerprint || null,
     score: finalScore,
     stars: starsEarned,
     income: income,
@@ -229,12 +237,6 @@ async function applyRunStats(playerId, ocr, client) {
     // Throw error so the user sees the rejection message in Discord
     throw new Error(`Database Error: Could not save run. ${runError.message}`);
   }
-
-  const { data: player } = await supabase
-    .from("players")
-    .select("guild_id")
-    .eq("id", playerId)
-    .single();
 
   const affectedGuildId = player?.guild_id || null;
 

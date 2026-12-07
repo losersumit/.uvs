@@ -109,11 +109,14 @@ Extract these exact values into JSON. All numerical fields must be returned as s
   "valid": true,
   "distance_km": "string", (e.g. "2350" or "1.234")
   "time_minutes": "string", (convert "7h 30m" to total minutes as a string, e.g. "450")
+  "fuel_consumed": "string", (exact value, e.g. "120" or "45")
   "damage_penalty": "string", (exact value, e.g. "-" or "1.200")
   "time_penalty": "string", (exact value, e.g. "2.011")
   "income": "string", (exact value, e.g. "5.037")
   "level": "string", (The level shown, e.g. "42")
-  "xp": "string" (current XP, e.g. "80.800")
+  "xp": "string", (current XP, e.g. "80.800")
+  "remove_penalties_disabled": true or false, (true ONLY if the "Remove penalties" button is visibly disabled/greyed-out/unclickable)
+  "ai_edited_suspicion": true or false (true ONLY if any numbers look AI-edited or pasted: warped/blurry digits, mismatched font weight/kerning, or smoothed-over background behind the text)
 }
 
 IMPORTANT: In this game, dots (.) are used as thousands separators, not decimals. Do not try to convert or parse them yourself; just return the exact string seen in the screenshot.
@@ -177,11 +180,14 @@ async function extractStatsWithGemini(imageBuffer, imageUrl, mimeType = "image/j
     if (result && result.valid) {
        result.distance_km = parseGameNumber(result.distance_km);
        result.time_minutes = parseGameNumber(result.time_minutes);
+       result.fuel_consumed = parseGameNumber(result.fuel_consumed);
        result.damage_penalty = parseGameNumber(result.damage_penalty);
        result.time_penalty = parseGameNumber(result.time_penalty);
        result.income = parseGameNumber(result.income);
        result.level = parseGameNumber(result.level);
        result.xp = parseGameNumber(result.xp);
+       result.remove_penalties_disabled = Boolean(result.remove_penalties_disabled);
+       result.ai_edited_suspicion = Boolean(result.ai_edited_suspicion);
     }
 
     return result;

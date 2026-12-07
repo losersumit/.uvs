@@ -10,7 +10,22 @@ const { supabase } = require("./supabase");
 const { getGuildConfig } = require("./guildConfig");
 const { mirrorJobLog } = require("./jobLogMirror");
 const { isUserSuspended, alertSuspendedAttempt } = require("./suspendedUsers");
-const { EmbedBuilder } = require("discord.js");
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
+
+const SUSPICIOUS_REPORTS_CHANNEL_ID = "1579605268030029844";
+
+function buildApproveButtonRow(authorId, guildId, ocrResult = null) {
+  const km = ocrResult?.distance_km || 0;
+  const time = ocrResult?.time_minutes || 0;
+  const income = ocrResult?.income || 0;
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`approve_rejected:${authorId}:${guildId}:${km}:${time}:${income}`)
+      .setLabel("Approve")
+      .setStyle(ButtonStyle.Success)
+      .setEmoji("✅")
+  );
+}
 const { addUnbCash } = require("./unbService");
 const { scheduleImageRetry } = require("./retryService");
 
@@ -28,16 +43,16 @@ function isValidImage(url) {
 
 async function reactWithErrorCode(message, codeString) {
   const digitEmojis = {
-    "0": "1530702403089993862",
-    "1": "1530702377328316436",
-    "2": "1530702384483799040",
-    "3": "1530702392650240141",
-    "4": "1530702380872634438",
-    "5": "1530702386576752650",
-    "6": "1530702388875362474",
-    "7": "1530702395913277640",
-    "8": "1530702407116525578",
-    "9": "1530702399478563027"
+    "0": "1579608209797283990",
+    "1": "1579608191228977307",
+    "2": "1579607409066774638",
+    "3": "1579608203568619603",
+    "4": "1579608207020785756",
+    "5": "1579608214989709342",
+    "6": "1579608194307858543",
+    "7": "1579608196866379868",
+    "8": "1579608212347555920",
+    "9": "1579608199051477094"
   };
   try {
     await message.react("1530700762219544637").catch(() => {}); // new reject emoji
@@ -91,6 +106,9 @@ function getErrorCodeForError(err) {
   if (msg.includes("Level regression detected")) {
     return "209";
   }
+  if (msg.includes("Remove penalties button is disabled")) {
+    return "210";
+  }
   
   return null; // System / API temporary errors are queued for retry instead of sending code 301
 }
@@ -101,6 +119,7 @@ function registerScreenshotListener(client) {
     let imageBuffer = null;
     let contentType = null;
     let attachmentUrl = null;
+    let lastOcrResult = null;
 
     try {
       // ignore bots
@@ -296,7 +315,10 @@ function registerScreenshotListener(client) {
               embed.setImage(`attachment://${firstAttachment.name}`);
             }
             embed.setDescription(embed.data.description + "\n\n<a:rejected_redo:1530700762219544637> Rejected (Code: 105 - Layout Verification Failed)");
-            await mirroredMessage.edit({ embeds: [embed] });
+            await mirroredMessage.edit({
+              embeds: [embed],
+              components: [buildApproveButtonRow(message.author.id, message.guild.id, null)]
+            });
           } catch (editErr) {
             console.error("[MIRROR_EDIT] Failed to edit mirror status:", editErr);
           }
@@ -304,7 +326,54 @@ function registerScreenshotListener(client) {
         return;
       }
 
+      lastOcrResult = ocrResult;
       ocrResult.image_hash = imageHash;
+
+      if (ocrResult.remove_penalties_disabled) {
+        throw new Error("Remove penalties button is disabled. Please submit a valid job log.");
+      }
+
+      // 4️⃣ Job-Data Fingerprinting (approve, but warn suspicious channel if duplicate or AI-edited)
+      const fpRaw = `${ocrResult.distance_km}|${ocrResult.time_minutes}|${ocrResult.fuel_consumed || 0}|${ocrResult.time_penalty || 0}|${ocrResult.damage_penalty || 0}|${ocrResult.income}`;
+      const jobFingerprint = crypto.createHash("sha256").update(fpRaw).digest("hex");
+      ocrResult.job_fingerprint = jobFingerprint;
+
+      try {
+        const { data: fpMatch } = await supabase
+          .from("runs")
+          .select("id, player_id, created_at")
+          .eq("job_fingerprint", jobFingerprint)
+          .limit(1)
+          .maybeSingle();
+
+        const firstAttachmentName = message.attachments.first()?.name || "";
+        const nonScreenshotName = !firstAttachmentName.toLowerCase().startsWith("screenshot");
+
+        if (fpMatch || ocrResult.ai_edited_suspicion || nonScreenshotName) {
+          const warnChannel = await client.channels.fetch(SUSPICIOUS_REPORTS_CHANNEL_ID).catch(() => null);
+          if (warnChannel) {
+            const reasons = [];
+            if (fpMatch) reasons.push(`Duplicate job-data fingerprint (matches run \`#${fpMatch.id}\`)`);
+            if (ocrResult.ai_edited_suspicion) reasons.push("Possible AI-edited or pasted numbers detected by Vision");
+            if (nonScreenshotName) reasons.push(`Unusual filename (\`${firstAttachmentName || "unknown"}\` does not start with \`Screenshot\`)`);
+
+            const warnEmbed = new EmbedBuilder()
+              .setColor(0xffaa00)
+              .setTitle("⚠️ Suspicious Job Log (Auto-Approved)")
+              .setDescription(
+                `👤 **Driver:** <@${message.author.id}> (\`${message.author.tag}\`)\n` +
+                `🏢 **Guild:** ${guildConfig.guild_name || message.guild.name} (\`${message.guild.id}\`)\n` +
+                `🔍 **Reason:** ${reasons.join(" • ")}\n` +
+                `📊 **Stats:** ${ocrResult.distance_km} km | ${ocrResult.time_minutes} min | \$${ocrResult.income} | Fuel: ${ocrResult.fuel_consumed || 0} | TimePen: ${ocrResult.time_penalty || 0} | DmgPen: ${ocrResult.damage_penalty || 0}\n` +
+                `🔗 **Message:** [Jump to Message](${message.url})`
+              )
+              .setTimestamp();
+            await warnChannel.send({ embeds: [warnEmbed] }).catch(() => {});
+          }
+        }
+      } catch (fpErr) {
+        console.warn("[Fingerprint] Check failed:", fpErr.message);
+      }
 
       let player;
       player = await getOrCreatePlayer(
@@ -411,6 +480,8 @@ function registerScreenshotListener(client) {
         } else if (code === "103") {
           const text = err.message.replace("❌ ", "");
           await message.channel.send(`${text}\n-# *This message was meant for <@${message.author.id}>.*`).catch(() => {});
+        } else if (code === "210") {
+          await message.channel.send(`❌ **Rejected (Code 210):** The "Remove penalties" button appears disabled. Please submit a valid job log.\n-# *This message was meant for <@${message.author.id}>.*`).catch(() => {});
         }
 
         if (mirroredMessage) {
@@ -421,7 +492,10 @@ function registerScreenshotListener(client) {
               embed.setImage(`attachment://${firstAttachment.name}`);
             }
             embed.setDescription(embed.data.description + `\n\n<a:rejected_redo:1530700762219544637> Rejected (Code: ${code})`);
-            await mirroredMessage.edit({ embeds: [embed] });
+            await mirroredMessage.edit({
+              embeds: [embed],
+              components: [buildApproveButtonRow(message.author.id, message.guild.id, lastOcrResult)]
+            });
           } catch (editErr) {
             console.error("[MIRROR_EDIT] Failed to edit mirror status:", editErr);
           }

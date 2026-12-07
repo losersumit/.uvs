@@ -11,6 +11,7 @@
 const { supabase } = require("../stats_system/supabase");
 const { isOwner } = require("../owner");
 const { clearGuildConfigCache } = require("../stats_system/guildConfig");
+const { repostGlobalChannel } = require("../stats_system/leaderboardService");
 
 // ─── /set-founder ───────────────────────────────────────────────────────────
 async function setfounder(interaction) {
@@ -153,6 +154,10 @@ async function approveguild(interaction) {
 
   if (error)
     return interaction.editReply(`❌ Failed to approve guild: ${error.message}`);
+
+  repostGlobalChannel(interaction.client).catch(err =>
+    console.error("[/approve-guild] Failed to repost global channel:", err.message)
+  );
 
   return interaction.editReply(
     `✅ Guild **${guild_name}** (\`${guild_id}\`) approved successfully!\n` +

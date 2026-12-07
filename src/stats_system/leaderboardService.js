@@ -8,7 +8,13 @@ const {
   StringSelectMenuOptionBuilder,
   ButtonBuilder,
   ButtonStyle,
-  WebhookClient
+  ContainerBuilder,
+  TextDisplayBuilder,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  ThumbnailBuilder,
+  MessageFlags
 } = require("discord.js");
 
 // ─── Emoji IDs ───
@@ -673,11 +679,275 @@ async function renderHQLeaderboardPage(guildId, lb1Sort = "distance", lb1Page = 
 }
 
 // ─────────────────────────────────────────────────────────────
-// GLOBAL WEBHOOK SUPPORT
+// GLOBAL VTC CHANNEL SUPPORT (Discord Components V2)
 // ─────────────────────────────────────────────────────────────
 
 let globalWebhookUpdating = false;
 let globalWebhookNeedsUpdate = false;
+let cachedGlobalChannelIds = null;
+const globalPanelMessageIds = new Map(); // channelId -> messageId
+
+async function resolveGlobalChannelIds(client) {
+  if (cachedGlobalChannelIds && cachedGlobalChannelIds.length > 0) {
+    return cachedGlobalChannelIds;
+  }
+
+  const channelIds = [];
+  if (process.env.GLOBAL_LB_CHANNEL_ID) {
+    for (const id of process.env.GLOBAL_LB_CHANNEL_ID.split(",")) {
+      const trimmed = id.trim();
+      if (trimmed) channelIds.push(trimmed);
+    }
+  }
+
+  if (channelIds.length === 0 && process.env.GLOBAL_LB_WEBHOOK_URL) {
+    const urls = process.env.GLOBAL_LB_WEBHOOK_URL.split(",").map(u => u.trim()).filter(Boolean);
+    for (const url of urls) {
+      const match = url.match(/\/webhooks\/(\d+)\/([^/?]+)/);
+      if (!match) continue;
+      try {
+        const wh = await client.fetchWebhook(match[1], match[2]);
+        if (wh?.channelId && !channelIds.includes(wh.channelId)) {
+          channelIds.push(wh.channelId);
+        }
+      } catch (err) {
+        console.warn(`[Global Channel] Could not resolve webhook ${match[1]}:`, err.message);
+      }
+    }
+  }
+
+  cachedGlobalChannelIds = channelIds;
+  return channelIds;
+}
+
+async function clearChannelMessages(channel) {
+  try {
+    let fetched;
+    do {
+      fetched = await channel.messages.fetch({ limit: 100 });
+      if (fetched.size === 0) break;
+
+      const twoWeeksAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
+      const recent = fetched.filter(m => m.createdTimestamp > twoWeeksAgo);
+      const old = fetched.filter(m => m.createdTimestamp <= twoWeeksAgo);
+
+      if (recent.size > 0) {
+        await channel.bulkDelete(recent, true).catch(() => {});
+      }
+      for (const msg of old.values()) {
+        await msg.delete().catch(() => {});
+      }
+    } while (fetched.size >= 2);
+  } catch (err) {
+    console.error(`[Global Channel] Failed to clear channel ${channel.id}:`, err.message);
+  }
+}
+
+function buildVtcCardContainer(guild, latestRun) {
+  let parsedColor = 0xffffff;
+  if (typeof guild.embed_color === "number") parsedColor = guild.embed_color;
+  else if (typeof guild.embed_color === "string") parsedColor = parseInt(guild.embed_color.replace("#", ""), 16);
+  if (isNaN(parsedColor) || parsedColor > 16777215 || parsedColor < 0) parsedColor = 0xffffff;
+
+  const founderDiscordId  = guild.founder || null;
+  const managerDiscordIds = guild.manager ? guild.manager.split(",").map(m => m.trim()).filter(Boolean) : [];
+
+  const founderLine  = founderDiscordId ? `${E.founder} **Founder:** <@${founderDiscordId}>\n` : "";
+  const managersLine = managerDiscordIds.length > 0
+    ? `${E.manager} **Managers:** ${managerDiscordIds.map(id => `<@${id}>`).join(", ")}\n`
+    : "";
+
+  const headerText =
+    `## 🏢 ${guild.guild_tag || "[VTC]"} ${guild.guild_name || "Unknown Guild"}\n` +
+    (founderLine || managersLine ? `${founderLine}${managersLine}`.trimEnd() : "-# Registered UVS Virtual Trucking Company");
+
+  const statsText =
+    `${E.networth} **Net Worth:** \$${formatCompact(guild.total_income)}\n` +
+    `${E.drivers} **Drivers:** ${guild.driver_count}\n` +
+    `${E.time} **Time:** ${formatHours(guild.total_time_minutes)}\n` +
+    `${E.distance} **Distance:** ${formatDistance(guild.total_distance_km)}\n` +
+    `${E.runs} **Runs:** ${guild.total_runs}`;
+
+  let footerText = "-# • No jobs logged yet •";
+  if (latestRun?.created_at) {
+    const unix = Math.floor(new Date(latestRun.created_at).getTime() / 1000);
+    footerText = `-# • Latest Job • <t:${unix}:R> (<t:${unix}:d>)`;
+  }
+
+  const container = new ContainerBuilder().setAccentColor(parsedColor);
+
+  if (guild.avatar_url) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerText))
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(guild.avatar_url))
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(headerText));
+  }
+
+  container
+    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(statsText))
+    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(footerText));
+
+  return container;
+}
+
+function padRight(str, len) {
+  const s = String(str);
+  return s.length >= len ? s.slice(0, len - 1) + "…" : s + " ".repeat(len - s.length);
+}
+
+function padLeft(str, len) {
+  const s = String(str);
+  return s.length >= len ? s.slice(0, len) : " ".repeat(len - s.length) + s;
+}
+
+async function buildGlobalPanelContainer() {
+  const { data: allGuilds } = await supabase
+    .from("approved_guilds")
+    .select("guild_id, guild_tag, guild_name, approved_at, created_at, is_suspended, temp_suspension")
+    .order("approved_at", { ascending: true });
+
+  const vtcGuilds = (allGuilds || []).filter(g => g.guild_id !== process.env.HQ_GUILD_ID);
+  const guildMap = new Map(vtcGuilds.map(g => [g.guild_id, g]));
+
+  // 1. Latest job done by any VTC
+  const { data: recentRuns } = await supabase
+    .from("runs")
+    .select("created_at, guild_id")
+    .not("guild_id", "is", null)
+    .order("created_at", { ascending: false })
+    .limit(10);
+
+  let latestJobLine = "🚚 **Latest job done by VTC:** *No jobs logged yet*";
+  if (recentRuns && recentRuns.length > 0) {
+    const match = recentRuns.find(r => r.guild_id && guildMap.has(r.guild_id));
+    if (match) {
+      const g = guildMap.get(match.guild_id);
+      const unix = Math.floor(new Date(match.created_at).getTime() / 1000);
+      latestJobLine = `🚚 **Latest job done by VTC:** **${g.guild_tag || "[VTC]"} ${g.guild_name}** • <t:${unix}:R>`;
+    }
+  }
+
+  // 2. Weekly Top 5 VTCs by kilometers + job count
+  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const { data: weeklyRuns } = await supabase
+    .from("runs")
+    .select("distance, guild_id")
+    .not("guild_id", "is", null)
+    .gte("created_at", sevenDaysAgo);
+
+  const weeklyAgg = new Map();
+  if (weeklyRuns) {
+    for (const run of weeklyRuns) {
+      const gid = run.guild_id;
+      if (!gid || !guildMap.has(gid)) continue;
+      if (!weeklyAgg.has(gid)) weeklyAgg.set(gid, { km: 0, jobs: 0 });
+      const entry = weeklyAgg.get(gid);
+      entry.km += Number(run.distance || 0);
+      entry.jobs += 1;
+    }
+  }
+
+  const top5Weekly = [...weeklyAgg.entries()]
+    .sort((a, b) => b[1].km - a[1].km)
+    .slice(0, 5);
+
+  let weeklyTable = "```\n";
+  weeklyTable += `${padRight("Rank", 5)} ${padRight("VTC", 22)} ${padLeft("Kilometers", 12)} ${padLeft("Jobs", 6)}\n`;
+  weeklyTable += `${"─".repeat(48)}\n`;
+  if (top5Weekly.length === 0) {
+    weeklyTable += "No jobs logged in the last 7 days.\n";
+  } else {
+    top5Weekly.forEach(([gid, stats], idx) => {
+      const g = guildMap.get(gid);
+      const label = `${g.guild_tag || ""} ${g.guild_name}`.trim();
+      const kmStr = `${Math.round(stats.km).toLocaleString()} km`;
+      weeklyTable += `${padRight(`#${idx + 1}`, 5)} ${padRight(label, 22)} ${padLeft(kmStr, 12)} ${padLeft(stats.jobs, 6)}\n`;
+    });
+  }
+  weeklyTable += "```";
+
+  // 3. Registered VTCs Directory table
+  let registryTable = "```\n";
+  registryTable += `${padRight("VTC", 22)} ${padRight("Registered", 12)} ${padRight("Status", 12)}\n`;
+  registryTable += `${"─".repeat(48)}\n`;
+  if (vtcGuilds.length === 0) {
+    registryTable += "No VTCs registered yet.\n";
+  } else {
+    for (const g of vtcGuilds) {
+      const label = `${g.guild_tag || ""} ${g.guild_name}`.trim();
+      const regRaw = g.approved_at || g.created_at;
+      const regDate = regRaw ? new Date(regRaw).toISOString().slice(0, 10) : "Unknown";
+      let status = "🟢 Active";
+      if (g.is_suspended) status = "🔴 Suspended";
+      else if (g.temp_suspension) status = "🟡 Temp Susp.";
+      registryTable += `${padRight(label, 22)} ${padRight(regDate, 12)} ${padRight(status, 12)}\n`;
+    }
+  }
+  registryTable += "```";
+
+  const nowUnix = Math.floor(Date.now() / 1000);
+
+  return new ContainerBuilder()
+    .setAccentColor(0xff7801)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `## 📊 UVS Global VTC Network Panel\n${latestJobLine}`
+      )
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`**🏆 Weekly Top 5 VTCs (by Kilometers)**\n${weeklyTable}`)
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`**📋 Registered VTCs Directory**\n${registryTable}`)
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# Last updated <t:${nowUnix}:R> • ${vtcGuilds.length} VTCs registered`)
+    );
+}
+
+async function upsertGlobalPanel(channel, client) {
+  const panelContainer = await buildGlobalPanelContainer();
+  const payload = {
+    components: [panelContainer],
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] }
+  };
+
+  let panelMsgId = globalPanelMessageIds.get(channel.id) || null;
+  if (!panelMsgId) {
+    try {
+      const recent = await channel.messages.fetch({ limit: 15 });
+      const existing = recent.find(m => m.author?.id === client.user?.id && m.components?.length > 0 && JSON.stringify(m.components).includes("UVS Global VTC Network Panel"));
+      if (existing) panelMsgId = existing.id;
+    } catch (_) {}
+  }
+
+  if (panelMsgId) {
+    try {
+      const msg = await channel.messages.fetch(panelMsgId);
+      await msg.edit(payload);
+      globalPanelMessageIds.set(channel.id, panelMsgId);
+      return;
+    } catch (_) {
+      globalPanelMessageIds.delete(channel.id);
+    }
+  }
+
+  try {
+    const sent = await channel.send(payload);
+    globalPanelMessageIds.set(channel.id, sent.id);
+  } catch (err) {
+    console.error(`[Global Channel] Failed to send panel in ${channel.id}:`, err.message);
+  }
+}
 
 async function updateGlobalWebhook(client, guildId = null) {
   if (globalWebhookUpdating) {
@@ -686,7 +956,7 @@ async function updateGlobalWebhook(client, guildId = null) {
   }
   globalWebhookUpdating = true;
   try {
-    await performGlobalWebhookUpdate(client, guildId);
+    await performGlobalWebhookUpdate(client, guildId, false);
   } finally {
     globalWebhookUpdating = false;
     if (globalWebhookNeedsUpdate) {
@@ -696,32 +966,69 @@ async function updateGlobalWebhook(client, guildId = null) {
   }
 }
 
-async function performGlobalWebhookUpdate(client, guildId = null) {
-  const webhookUrlsStr = process.env.GLOBAL_LB_WEBHOOK_URL;
-  if (!webhookUrlsStr) return;
+async function repostGlobalChannel(client) {
+  if (globalWebhookUpdating) {
+    // Wait briefly if an update is in flight
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  globalWebhookUpdating = true;
+  try {
+    await performGlobalWebhookUpdate(client, null, true);
+  } finally {
+    globalWebhookUpdating = false;
+  }
+}
 
-  const webhookUrls = webhookUrlsStr.split(",").map(url => url.trim()).filter(url => url.length > 0);
-  if (webhookUrls.length === 0) return;
+async function performGlobalWebhookUpdate(client, guildId = null, forceRepost = false) {
+  const channelIds = await resolveGlobalChannelIds(client);
+  if (channelIds.length === 0) return;
+
+  const channels = [];
+  for (const cid of channelIds) {
+    try {
+      const ch = await client.channels.fetch(cid);
+      if (ch && ch.isTextBased()) channels.push(ch);
+    } catch (err) {
+      console.warn(`[Global Channel] Could not fetch channel ${cid}:`, err.message);
+    }
+  }
+  if (channels.length === 0) return;
+
+  if (forceRepost) {
+    for (const ch of channels) {
+      await clearChannelMessages(ch);
+      globalPanelMessageIds.delete(ch.id);
+    }
+  }
 
   try {
     let guildsQuery = supabase
       .from("approved_guilds")
       .select("guild_id, guild_tag, guild_name, net_worth, embed_color, webhook_id, avatar_url, runs, founder, manager, temp_suspension")
-      .eq("is_suspended", false);
+      .eq("is_suspended", false)
+      .order("approved_at", { ascending: true });
 
-    if (guildId) guildsQuery = guildsQuery.eq("guild_id", guildId);
+    if (guildId && !forceRepost) guildsQuery = guildsQuery.eq("guild_id", guildId);
 
     const { data: guildsData } = await guildsQuery;
-
-    let guildStatsQuery = supabase
-      .from("player_stats")
-      .select("total_time_minutes, total_distance_km, players!inner(guild_id)");
-
-    if (guildId) guildStatsQuery = guildStatsQuery.eq("players.guild_id", guildId);
-
-    const { data: guildStats } = await guildStatsQuery;
-
     if (!guildsData) return;
+
+    let playersQuery = supabase
+      .from("players")
+      .select("guild_id");
+
+    if (guildId && !forceRepost) playersQuery = playersQuery.eq("guild_id", guildId);
+
+    const { data: playersData } = await playersQuery;
+
+    let runsQuery = supabase
+      .from("runs")
+      .select("guild_id, time_taken, distance")
+      .not("guild_id", "is", null);
+
+    if (guildId && !forceRepost) runsQuery = runsQuery.eq("guild_id", guildId);
+
+    const { data: runsData } = await runsQuery;
 
     const guildAggregates = new Map();
     for (const guild of guildsData) {
@@ -735,30 +1042,38 @@ async function performGlobalWebhookUpdate(client, guildId = null) {
       });
     }
 
-    if (guildStats) {
-      for (const stat of guildStats) {
-        const gid = stat.players?.guild_id;
-        if (!gid || !guildAggregates.has(gid)) continue;
-        const agg = guildAggregates.get(gid);
-        agg.total_time_minutes += Number(stat.total_time_minutes || 0);
-        agg.total_distance_km  += Number(stat.total_distance_km  || 0);
-        agg.driver_count += 1;
+    if (playersData) {
+      for (const p of playersData) {
+        if (!p.guild_id || !guildAggregates.has(p.guild_id)) continue;
+        guildAggregates.get(p.guild_id).driver_count += 1;
+      }
+    }
+
+    if (runsData) {
+      for (const run of runsData) {
+        if (!run.guild_id || !guildAggregates.has(run.guild_id)) continue;
+        const agg = guildAggregates.get(run.guild_id);
+        agg.total_time_minutes += Number(run.time_taken || 0);
+        agg.total_distance_km  += Number(run.distance   || 0);
       }
     }
 
     for (const guild of guildAggregates.values()) {
       if (guild.guild_id === process.env.HQ_GUILD_ID) continue;
 
+      const storedIds = (!forceRepost && guild.webhook_id)
+        ? String(guild.webhook_id).split(",").map(id => id.trim())
+        : [];
+
       // Temp-suspended: delete card and clear webhook_id
       if (guild.temp_suspension) {
-        const storedIds = guild.webhook_id ? String(guild.webhook_id).split(",").map(id => id.trim()) : [];
-        for (let idx = 0; idx < webhookUrls.length; idx++) {
+        for (let idx = 0; idx < channels.length; idx++) {
           const messageId = storedIds[idx] || null;
           if (!messageId) continue;
           try {
-            const wc = new WebhookClient({ url: webhookUrls[idx] });
-            await wc.deleteMessage(messageId);
-            console.log(`[Global Webhook] Deleted temp-suspended card for ${guild.guild_name}`);
+            const msg = await channels[idx].messages.fetch(messageId);
+            await msg.delete();
+            console.log(`[Global Channel] Deleted temp-suspended card for ${guild.guild_name}`);
           } catch (_) {}
         }
         if (guild.webhook_id) {
@@ -767,76 +1082,44 @@ async function performGlobalWebhookUpdate(client, guildId = null) {
         continue;
       }
 
-      // Role lines for webhook card
-      const founderDiscordId  = guild.founder || null;
-      const managerDiscordIds = guild.manager ? guild.manager.split(",").map(m => m.trim()).filter(Boolean) : [];
-
-      const founderLine  = founderDiscordId  ? `<:founder:1567953792652156989> **Founder:** <@${founderDiscordId}>\n` : "";
-      const managersLine = managerDiscordIds.length > 0
-        ? `<:manager:1567953799291740253> **Managers:** ${managerDiscordIds.map(id => `<@${id}>`).join(", ")}\n`
-        : "";
-
-      const description =
-        `${founderLine}` +
-        `${managersLine}` +
-        (founderLine || managersLine ? "\n" : "") +
-        `<:networth:1567953794669481994> **Net Worth:** \$${formatCompact(guild.total_income)}\n` +
-        `<:drivers:1567953797094051911> **Drivers:** ${guild.driver_count}\n` +
-        `<:time:1567953802022359112> **Time:** ${formatHours(guild.total_time_minutes)}\n` +
-        `<:distance:1567953812189225121> **Distance:** ${formatDistance(guild.total_distance_km)}\n` +
-        `<:runs:1567953790072524821> **Runs:** ${guild.total_runs}`;
-
-      let parsedColor = 0xffffff;
-      if (typeof guild.embed_color === "number") parsedColor = guild.embed_color;
-      else if (typeof guild.embed_color === "string") parsedColor = parseInt(guild.embed_color.replace("#", ""), 16);
-      if (isNaN(parsedColor) || parsedColor > 16777215 || parsedColor < 0) parsedColor = 0xffffff;
-
       const { data: latestRun } = await supabase
         .from("runs")
-        .select("created_at, players!inner(guild_id)")
-        .eq("players.guild_id", guild.guild_id)
+        .select("created_at")
+        .eq("guild_id", guild.guild_id)
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
 
-      let footerText = "• No jobs logged yet •";
-      if (latestRun?.created_at) {
-        footerText = `• Latest Job • ${new Date(latestRun.created_at).toLocaleString()}`;
-      }
-
-      const embed = {
-        title: `🏢 ${guild.guild_tag || "[VTC]"} ${guild.guild_name || "Unknown Guild"}`,
-        description,
-        color: parsedColor,
-        thumbnail: guild.avatar_url ? { url: guild.avatar_url } : undefined,
-        footer: { text: footerText }
+      const cardContainer = buildVtcCardContainer(guild, latestRun);
+      const payload = {
+        components: [cardContainer],
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: { parse: [] }
       };
 
-      const storedIds = guild.webhook_id ? String(guild.webhook_id).split(",").map(id => id.trim()) : [];
       const newIds = [];
-
-      for (let idx = 0; idx < webhookUrls.length; idx++) {
-        const url = webhookUrls[idx];
+      for (let idx = 0; idx < channels.length; idx++) {
+        const ch = channels[idx];
         const messageId = storedIds[idx] || null;
-        const webhookClient = new WebhookClient({ url });
-
         let sentId = null;
+
         if (messageId) {
           try {
-            await webhookClient.editMessage(messageId, { content: null, embeds: [embed] });
+            const msg = await ch.messages.fetch(messageId);
+            await msg.edit(payload);
             sentId = messageId;
           } catch (err) {
-            console.warn(`[Global Webhook] Failed to edit msg ${messageId} on webhook ${idx}: ${err.message}. Sending new...`);
+            console.warn(`[Global Channel] Failed to edit msg ${messageId} in ${ch.id}: ${err.message}. Sending new...`);
           }
         }
 
         if (!sentId) {
           try {
-            const sentMessage = await webhookClient.send({ content: null, embeds: [embed] });
+            const sentMessage = await ch.send(payload);
             sentId = sentMessage.id;
-            console.log(`[Global Webhook] Sent new embed on webhook ${idx} (ID: ${sentId})`);
+            console.log(`[Global Channel] Sent new Components V2 card in ${ch.id} (ID: ${sentId})`);
           } catch (err) {
-            console.error(`[Global Webhook] Failed to send to webhook ${idx}:`, err.message);
+            console.error(`[Global Channel] Failed to send card in ${ch.id}:`, err.message);
           }
         }
 
@@ -852,14 +1135,20 @@ async function performGlobalWebhookUpdate(client, guildId = null) {
       }
     }
 
+    // Update or send the bottom Global VTC Network Panel in each channel
+    for (const ch of channels) {
+      await upsertGlobalPanel(ch, client);
+    }
+
   } catch (err) {
-    console.error("Global Webhook update failed:", err);
+    console.error("Global Channel update failed:", err);
   }
 }
 
 module.exports = {
   updateLeaderboard,
   updateGlobalWebhook,
+  repostGlobalChannel,
   renderRosterPage,
   renderHQLeaderboardPage,
   resetRosterToDefault,

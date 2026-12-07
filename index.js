@@ -473,6 +473,94 @@ client.on("interactionCreate", async (interaction) => {
   if (interaction.isButton()) {
     const { customId, guild } = interaction;
 
+    // Owner-only Approve Rejected Job Log: approve_rejected:<authorId>:<guildId>:<km>:<time>:<income>
+    if (customId.startsWith("approve_rejected:")) {
+      const { isOwner } = require("./src/owner");
+      if (!isOwner(interaction.user.id)) {
+        return interaction.reply({ content: "❌ Only the bot owner can approve rejected job logs.", ephemeral: true });
+      }
+
+      await interaction.deferUpdate();
+      const parts = customId.split(":");
+      const targetUserId = parts[1];
+      const targetGuildId = parts[2];
+      const km = Number(parts[3]) || 0;
+      const time = Number(parts[4]) || 0;
+      const income = Number(parts[5]) || 0;
+
+      try {
+        const { supabase } = require("./src/stats_system/supabase");
+        const { getOrCreatePlayer } = require("./src/stats_system/statsService");
+
+        const player = await getOrCreatePlayer(targetUserId, targetUserId, targetUserId, targetGuildId);
+
+        const { data: stats } = await supabase
+          .from("player_stats")
+          .select("total_distance_km, total_time_minutes, total_income, runs")
+          .eq("player_id", player.id)
+          .single();
+
+        if (stats) {
+          await supabase
+            .from("player_stats")
+            .update({
+              total_distance_km: (Number(stats.total_distance_km) || 0) + km,
+              total_time_minutes: (Number(stats.total_time_minutes) || 0) + time,
+              total_income: (Number(stats.total_income) || 0) + income,
+              runs: (Number(stats.runs) || 0) + 1
+            })
+            .eq("player_id", player.id);
+        }
+
+        if (player.guild_id) {
+          const { data: gRow } = await supabase
+            .from("approved_guilds")
+            .select("net_worth, runs")
+            .eq("guild_id", player.guild_id)
+            .maybeSingle();
+
+          if (gRow) {
+            await supabase
+              .from("approved_guilds")
+              .update({
+                net_worth: (Number(gRow.net_worth) || 0) + income,
+                runs: (Number(gRow.runs) || 0) + 1
+              })
+              .eq("guild_id", player.guild_id);
+          }
+        }
+
+        await supabase.from("runs").insert({
+          player_id: player.id,
+          guild_id: player.guild_id || null,
+          distance: km,
+          time_taken: time,
+          income: income,
+          score: 0,
+          stars: 0
+        });
+
+        if (player.guild_id) {
+          updateLeaderboard(interaction.client, player.guild_id).catch(() => {});
+          updateGlobalWebhook(interaction.client, player.guild_id).catch(() => {});
+        }
+
+        const { EmbedBuilder } = require("discord.js");
+        const embed = EmbedBuilder.from(interaction.message.embeds[0]);
+        const firstAttachment = interaction.message.attachments.first();
+        if (firstAttachment) {
+          embed.setImage(`attachment://${firstAttachment.name}`);
+        }
+        embed.setDescription(
+          embed.data.description + `\n\n✅ **Manually Approved** by <@${interaction.user.id}> (+${km} km, +${time} min, +\$${income}, +1 run)`
+        );
+        await interaction.editReply({ embeds: [embed], components: [] });
+      } catch (err) {
+        console.error("[ApproveRejected] Error:", err);
+      }
+      return;
+    }
+
     // Roster Pagination: roster_page:<guildId>:<page>:<sortKey>
     if (customId.startsWith("roster_page:")) {
       const parts = customId.split(":");
