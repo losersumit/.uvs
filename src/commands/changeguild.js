@@ -107,7 +107,7 @@ async function execute(interaction) {
       // Confirm the guild change in the same embed
       const successEmbed = {
         title: "🏢 Guild Change Confirmed",
-        description: `Successfully changed guild/company for **${target.username}**.\n\n**New Guild:** ${selectedGuild.guild_name} [${selectedGuild.guild_tag}]\n**New Guild ID:** ${selectedGuild.guild_id}`,
+        description: `Successfully changed guild/company for **${target.username}**.\n\n**New Guild:** ${selectedGuild.guild_name} ${selectedGuild.guild_tag}\n**New Guild ID:** ${selectedGuild.guild_id}`,
         color: 0x00ff00
       };
 
