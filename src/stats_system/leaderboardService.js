@@ -687,6 +687,10 @@ let globalWebhookNeedsUpdate = false;
 let cachedGlobalChannelIds = null;
 const globalPanelMessageIds = new Map(); // channelId -> messageId
 
+const ESTABLISHED_VTC_CHANNEL_ID = "1560207910531764274";
+const STARTUP_VTC_CHANNEL_ID = "1580981496481718404";
+const VTC_NET_WORTH_THRESHOLD = 1_000_000;
+
 async function resolveGlobalChannelIds(client) {
   if (cachedGlobalChannelIds && cachedGlobalChannelIds.length > 0) {
     return cachedGlobalChannelIds;
@@ -713,6 +717,12 @@ async function resolveGlobalChannelIds(client) {
       } catch (err) {
         console.warn(`[Global Channel] Could not resolve webhook ${match[1]}:`, err.message);
       }
+    }
+  }
+
+  for (const tierId of [ESTABLISHED_VTC_CHANNEL_ID, STARTUP_VTC_CHANNEL_ID]) {
+    if (!channelIds.includes(tierId)) {
+      channelIds.push(tierId);
     }
   }
 
@@ -805,16 +815,27 @@ function padLeft(str, len) {
   return s.length >= len ? s.slice(0, len) : " ".repeat(len - s.length) + s;
 }
 
-async function buildGlobalPanelContainer() {
+async function buildGlobalPanelContainer(channelId = null) {
   const { data: allGuilds } = await supabase
     .from("approved_guilds")
-    .select("guild_id, guild_tag, guild_name, approved_at, created_at, is_suspended, temp_suspension")
+    .select("guild_id, guild_tag, guild_name, net_worth, approved_at, created_at, is_suspended, temp_suspension")
     .order("approved_at", { ascending: true });
 
-  const vtcGuilds = (allGuilds || []).filter(g => g.guild_id !== process.env.HQ_GUILD_ID);
+  const allVtcGuilds = (allGuilds || []).filter(g => g.guild_id !== process.env.HQ_GUILD_ID);
+  const globalGuildMap = new Map(allVtcGuilds.map(g => [g.guild_id, g]));
+
+  let vtcGuilds = allVtcGuilds;
+  let tierLabel = null;
+  if (channelId === ESTABLISHED_VTC_CHANNEL_ID) {
+    vtcGuilds = allVtcGuilds.filter(g => Number(g.net_worth || 0) >= VTC_NET_WORTH_THRESHOLD);
+    tierLabel = "Established";
+  } else if (channelId === STARTUP_VTC_CHANNEL_ID) {
+    vtcGuilds = allVtcGuilds.filter(g => Number(g.net_worth || 0) < VTC_NET_WORTH_THRESHOLD);
+    tierLabel = "Start Ups";
+  }
   const guildMap = new Map(vtcGuilds.map(g => [g.guild_id, g]));
 
-  // 1. Latest job done by any VTC
+  // 1. Latest job done by any VTC (global across all VTCs)
   const { data: recentRuns } = await supabase
     .from("runs")
     .select("created_at, guild_id")
@@ -824,9 +845,9 @@ async function buildGlobalPanelContainer() {
 
   let latestJobLine = "🚚 **Latest job done by VTC:** *No jobs logged yet*";
   if (recentRuns && recentRuns.length > 0) {
-    const match = recentRuns.find(r => r.guild_id && guildMap.has(r.guild_id));
+    const match = recentRuns.find(r => r.guild_id && globalGuildMap.has(r.guild_id));
     if (match) {
-      const g = guildMap.get(match.guild_id);
+      const g = globalGuildMap.get(match.guild_id);
       const unix = Math.floor(new Date(match.created_at).getTime() / 1000);
       latestJobLine = `🚚 **Latest job done by VTC:** **${g.guild_tag || "[VTC]"} ${g.guild_name}** • <t:${unix}:R>`;
     }
@@ -892,11 +913,15 @@ async function buildGlobalPanelContainer() {
 
   const nowUnix = Math.floor(Date.now() / 1000);
 
+  const panelTitle = tierLabel
+    ? `## 📊 UVS Global VTC Network Panel — ${tierLabel}`
+    : "## 📊 UVS Global VTC Network Panel";
+
   return new ContainerBuilder()
     .setAccentColor(0xff7801)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        `## 📊 UVS Global VTC Network Panel\n${latestJobLine}`
+        `${panelTitle}\n${latestJobLine}`
       )
     )
     .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
@@ -914,7 +939,7 @@ async function buildGlobalPanelContainer() {
 }
 
 async function upsertGlobalPanel(channel, client) {
-  const panelContainer = await buildGlobalPanelContainer();
+  const panelContainer = await buildGlobalPanelContainer(channel.id);
   const payload = {
     components: [panelContainer],
     flags: MessageFlags.IsComponentsV2,
@@ -1097,10 +1122,28 @@ async function performGlobalWebhookUpdate(client, guildId = null, forceRepost = 
         allowedMentions: { parse: [] }
       };
 
+      const isEstablished = Number(guild.net_worth || 0) >= VTC_NET_WORTH_THRESHOLD;
       const newIds = [];
       for (let idx = 0; idx < channels.length; idx++) {
         const ch = channels[idx];
         const messageId = storedIds[idx] || null;
+        const belongsInChannel =
+          ch.id === ESTABLISHED_VTC_CHANNEL_ID ? isEstablished :
+          ch.id === STARTUP_VTC_CHANNEL_ID     ? !isEstablished :
+          true;
+
+        if (!belongsInChannel) {
+          if (messageId) {
+            try {
+              const msg = await ch.messages.fetch(messageId);
+              await msg.delete();
+              console.log(`[Global Channel] Removed ${guild.guild_name} card from ${ch.id} (moved tier)`);
+            } catch (_) {}
+          }
+          newIds.push("");
+          continue;
+        }
+
         let sentId = null;
 
         if (messageId) {

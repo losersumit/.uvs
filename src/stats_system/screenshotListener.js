@@ -347,7 +347,8 @@ function registerScreenshotListener(client) {
           .maybeSingle();
 
         const firstAttachmentName = message.attachments.first()?.name || "";
-        const nonScreenshotName = !firstAttachmentName.toLowerCase().startsWith("screenshot");
+        const lowerName = firstAttachmentName.toLowerCase();
+        const nonScreenshotName = !lowerName.includes("screenshot") && !lowerName.startsWith("truckers_of_europe_3");
 
         if (fpMatch || ocrResult.ai_edited_suspicion || nonScreenshotName) {
           const warnChannel = await client.channels.fetch(SUSPICIOUS_REPORTS_CHANNEL_ID).catch(() => null);
