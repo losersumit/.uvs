@@ -9,7 +9,7 @@
  */
 require('dotenv').config();
 
-// ─── ENV SAFETY CHECK ───
+// ─── ENV SAFETY CHECK ─── 
 function requireEnv(name) {
   if (!process.env[name]) {
     throw new Error(`❌ Missing required env var: ${name}`);
