@@ -1019,10 +1019,12 @@ async function performGlobalWebhookUpdate(client, guildId = null, forceRepost = 
   }
   if (channels.length === 0) return;
 
+  const repostChannels = new Set();
   if (forceRepost) {
     for (const ch of channels) {
       await clearChannelMessages(ch);
       globalPanelMessageIds.delete(ch.id);
+      repostChannels.add(ch.id);
     }
   }
 
@@ -1080,6 +1082,40 @@ async function performGlobalWebhookUpdate(client, guildId = null, forceRepost = 
         const agg = guildAggregates.get(run.guild_id);
         agg.total_time_minutes += Number(run.time_taken || 0);
         agg.total_distance_km  += Number(run.distance   || 0);
+      }
+    }
+
+    if (!forceRepost) {
+      let needsFullFetchForRepost = false;
+      for (const guild of guildAggregates.values()) {
+        if (guild.guild_id === process.env.HQ_GUILD_ID || guild.temp_suspension) continue;
+        const storedIds = guild.webhook_id
+          ? String(guild.webhook_id).split(",").map(id => id.trim())
+          : [];
+        const isEstablished = Number(guild.net_worth || 0) >= VTC_NET_WORTH_THRESHOLD;
+        for (let idx = 0; idx < channels.length; idx++) {
+          const ch = channels[idx];
+          const belongsInChannel =
+            ch.id === ESTABLISHED_VTC_CHANNEL_ID ? isEstablished :
+            ch.id === STARTUP_VTC_CHANNEL_ID     ? !isEstablished :
+            true;
+          if (belongsInChannel && !storedIds[idx]) {
+            repostChannels.add(ch.id);
+            if (guildId) needsFullFetchForRepost = true;
+          }
+        }
+      }
+
+      if (needsFullFetchForRepost) {
+        return performGlobalWebhookUpdate(client, null, false);
+      }
+
+      for (const ch of channels) {
+        if (repostChannels.has(ch.id)) {
+          console.log(`[Global Channel] New VTC detected for ${ch.id}, purging and reposting all cards + panel...`);
+          await clearChannelMessages(ch);
+          globalPanelMessageIds.delete(ch.id);
+        }
       }
     }
 
@@ -1146,7 +1182,7 @@ async function performGlobalWebhookUpdate(client, guildId = null, forceRepost = 
 
         let sentId = null;
 
-        if (messageId) {
+        if (messageId && !repostChannels.has(ch.id)) {
           try {
             const msg = await ch.messages.fetch(messageId);
             await msg.edit(payload);
