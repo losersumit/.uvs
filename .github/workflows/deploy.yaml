@@ -1,4 +1,3 @@
-
 name: Deploy .uvs
 
 on:
@@ -11,14 +10,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - run: cp ~/bots/.uvs/.env .env
+      - name: Sync to /home/nigga/.uvs
+        run: |
+          rsync -a --delete --exclude '.env' --exclude 'node_modules' ./ ~/.uvs/
+          cp ~/bots/.uvs/.env ~/.uvs/.env
 
-      - run: |
+      - name: Install & Restart PM2
+        run: |
           export NVM_DIR="$HOME/.nvm"
           [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-
+          cd ~/.uvs
           npm ci --omit=dev
-
           pm2 restart .uvs || pm2 start index.js --name .uvs
-
           pm2 save
