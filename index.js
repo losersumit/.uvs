@@ -282,6 +282,7 @@ client.once("clientReady", async () => {
       options: [{ name: "guild_id", type: 3, description: "Target VTC's Guild ID", required: true }]
     },
     { name: "owner-cmds", description: "Show all owner-only commands (Owner Only)" },
+    { name: "restart", description: "Restart the bot (Owner Only)", default_member_permissions: "0" },
   ];
 
   // ─── Standard radio/misc commands ───
@@ -405,10 +406,20 @@ client.on("interactionCreate", async (interaction) => {
       "clearstats", "suspenduser", "changeguild", "changelevel",
       "suspendvtc", "restorevtc", "codes", "activateunbeconomy",
       "approve-guild", "set-founder", "set-manager",
-      "temp-suspend", "lift-temp-suspend", "owner-cmds"
+      "temp-suspend", "lift-temp-suspend", "owner-cmds", "restart"
     ]);
 
     const { isOwner } = require("./src/owner");
+    if (interaction.commandName === "restart") {
+      if (!isOwner(interaction.user.id)) {
+        return interaction.reply({ content: "❌ Only the bot owner can restart the bot.", ephemeral: true });
+      }
+      await interaction.reply({ content: "🔄 Restarting bot...", ephemeral: true }).catch(() => {});
+      console.log(`[Restart] Bot restart requested by owner ${interaction.user.tag} (${interaction.user.id})`);
+      client.destroy();
+      process.exit(0);
+    }
+
     if (!isOwner(interaction.user.id) && !ownerOnlyCommands.has(interaction.commandName)) {
       const { data: registeredPlayer, error: registrationError } = await supabase
         .from("players")
@@ -675,21 +686,8 @@ client.on("interactionCreate", async (interaction) => {
   }
 });
 
-// ─── RADIO MESSAGE MONITORING (+rd) & OWNER PREFIX COMMANDS (+restart) ───
+// ─── RADIO MESSAGE MONITORING (+rd) ───
 client.on("messageCreate", async (message) => {
-  if (message.author.bot) return;
-
-  if (message.content.trim().toLowerCase() === "+restart") {
-    const { isOwner } = require("./src/owner");
-    if (!isOwner(message.author.id)) {
-      return message.reply("❌ Only the bot owner can restart the bot.").catch(() => {});
-    }
-    await message.reply("🔄 Restarting bot...").catch(() => {});
-    console.log(`[Restart] Bot restart requested by owner ${message.author.tag} (${message.author.id})`);
-    client.destroy();
-    process.exit(0);
-  }
-
   try {
     await handleRadioMessage(message);
   } catch (err) {
