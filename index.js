@@ -676,4 +676,11 @@ client.on("guildMemberRemove", async (member) => {
   }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+const { startWithDeploymentLock } = require("./src/deploymentController");
+
+startWithDeploymentLock({
+  botName: "uvs",
+  supabase,
+  client,
+  token: process.env.DISCORD_TOKEN,
+});
