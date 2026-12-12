@@ -333,24 +333,46 @@ client.once("clientReady", async () => {
     ...sharedMiscCommands
   ];
 
-  // Register commands per-guild
-  for (const guildId of activeGuildIds) {
+  // Helper to register commands for a single guild
+  async function registerCommandsForGuild(guild) {
     try {
-      const guild = await client.guilds.fetch(guildId).catch(() => null);
-      if (!guild) {
-        console.warn(`[CommandReg] Could not fetch guild: ${guildId}`);
-        continue;
-      }
-
-      const isHQ = guildId === hqGuildId;
+      const isHQ = guild.id === hqGuildId;
       const targetCommands = isHQ ? hqCommands : standardCommands;
-
       await guild.commands.set(targetCommands);
-      console.log(`✅ Registered commands for guild: ${guild.name} (${guildId}) [HQ: ${isHQ}]`);
+      console.log(`✅ Registered commands for guild: ${guild.name} (${guild.id}) [HQ: ${isHQ}]`);
     } catch (err) {
-      console.error(`❌ Failed to register commands for guild ${guildId}:`, err.message);
+      console.error(`❌ Failed to register commands for guild ${guild.id}:`, err.message);
     }
   }
+  client.registerCommandsForGuild = registerCommandsForGuild;
+
+  // Register commands per-guild
+  for (const guildId of activeGuildIds) {
+    const guild = await client.guilds.fetch(guildId).catch(() => null);
+    if (!guild) {
+      console.warn(`[CommandReg] Could not fetch guild: ${guildId}`);
+      continue;
+    }
+    await registerCommandsForGuild(guild);
+  }
+
+  // Listen to approved_guilds for newly added guilds and register commands
+  supabase
+    .channel("approved_guilds_commands")
+    .on(
+      "postgres_changes",
+      { event: "INSERT", schema: "public", table: "approved_guilds" },
+      async (payload) => {
+        const newGuildId = payload.new?.guild_id;
+        if (!newGuildId) return;
+        const guild = await client.guilds.fetch(newGuildId).catch(() => null);
+        if (guild) {
+          console.log(`[CommandReg] New approved guild detected in DB: ${guild.name} (${newGuildId})`);
+          await registerCommandsForGuild(guild);
+        }
+      }
+    )
+    .subscribe();
 });
 
 client.on("guildCreate", async (guild) => {
@@ -359,6 +381,9 @@ client.on("guildCreate", async (guild) => {
     await guild.leave();
   } else {
     console.log(`✅ Joined approved guild: ${guild.name}`);
+    if (client.registerCommandsForGuild) {
+      await client.registerCommandsForGuild(guild);
+    }
   }
 });
 
@@ -650,8 +675,21 @@ client.on("interactionCreate", async (interaction) => {
   }
 });
 
-// ─── RADIO MESSAGE MONITORING (+rd) ───
+// ─── RADIO MESSAGE MONITORING (+rd) & OWNER PREFIX COMMANDS (+restart) ───
 client.on("messageCreate", async (message) => {
+  if (message.author.bot) return;
+
+  if (message.content.trim().toLowerCase() === "+restart") {
+    const { isOwner } = require("./src/owner");
+    if (!isOwner(message.author.id)) {
+      return message.reply("❌ Only the bot owner can restart the bot.").catch(() => {});
+    }
+    await message.reply("🔄 Restarting bot...").catch(() => {});
+    console.log(`[Restart] Bot restart requested by owner ${message.author.tag} (${message.author.id})`);
+    client.destroy();
+    process.exit(0);
+  }
+
   try {
     await handleRadioMessage(message);
   } catch (err) {
