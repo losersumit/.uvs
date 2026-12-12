@@ -221,7 +221,7 @@ async function processRetryItem(client, item) {
       item.guildId
     );
 
-    const { starsEarned } = await applyRunStats(player.id, ocrResult, client);
+    const { starsEarned, runId } = await applyRunStats(player.id, ocrResult, client);
 
     // UNB Economy Integration
     if (guildConfig.enable_unb_economy) {
@@ -270,6 +270,9 @@ async function processRetryItem(client, item) {
           embed.setImage(`attachment://${firstAttachment.name}`);
         }
         embed.setDescription(embed.data.description + "\n\n<a:green_tick:1530697317697585153> Accepted (via Retry)");
+        if (runId) {
+          embed.setFooter({ text: `User ID: ${item.authorId} | Sr. No: ${runId}` });
+        }
         await mirroredMessage.edit({ embeds: [embed] });
       } catch (editErr) {
         console.error("[RetryService] Failed to edit mirror status:", editErr.message);

@@ -59,7 +59,8 @@ async function mirrorJobLog(client, message, guildConfig, guildName) {
 
     const embed = new EmbedBuilder()
       .setColor(color)
-      .setDescription(description);
+      .setDescription(description)
+      .setFooter({ text: `User ID: ${message.author.id}` });
 
     // ── Download attachments ───────────────────────────────────
     const files = [];

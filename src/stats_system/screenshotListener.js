@@ -384,7 +384,7 @@ function registerScreenshotListener(client) {
         message.guild.id
       );
 
-      const { starsEarned } = await applyRunStats(
+      const { starsEarned, runId } = await applyRunStats(
         player.id,
         ocrResult,
         client
@@ -438,6 +438,9 @@ function registerScreenshotListener(client) {
             embed.setImage(`attachment://${firstAttachment.name}`);
           }
           embed.setDescription(embed.data.description + "\n\n<a:green_tick:1530697317697585153> Accepted");
+          if (runId) {
+            embed.setFooter({ text: `User ID: ${message.author.id} | Sr. No: ${runId}` });
+          }
           await mirroredMessage.edit({ embeds: [embed] });
         } catch (editErr) {
           console.error("[MIRROR_EDIT] Failed to edit mirror status:", editErr);

@@ -220,17 +220,21 @@ async function applyRunStats(playerId, ocr, client) {
     .single();
 
   // 2. INSERT RUN AND CHECK FOR ERROR (Fixes silent failure)
-  const { error: runError } = await supabase.from("runs").insert({
-    player_id: playerId,
-    guild_id: player?.guild_id || null,
-    image_hash: ocr.image_hash,
-    job_fingerprint: ocr.job_fingerprint || null,
-    score: finalScore,
-    stars: starsEarned,
-    income: income,
-    distance: distanceKm,
-    time_taken: timeMinutes
-  });
+  const { data: insertedRun, error: runError } = await supabase
+    .from("runs")
+    .insert({
+      player_id: playerId,
+      guild_id: player?.guild_id || null,
+      image_hash: ocr.image_hash,
+      job_fingerprint: ocr.job_fingerprint || null,
+      score: finalScore,
+      stars: starsEarned,
+      income: income,
+      distance: distanceKm,
+      time_taken: timeMinutes
+    })
+    .select("id")
+    .single();
 
   if (runError) {
     console.error("❌ FAILED TO SAVE RUN HASH:", runError);
@@ -288,7 +292,7 @@ async function applyRunStats(playerId, ocr, client) {
     console.error("Failed to trigger leaderboard updates:", err);
   }
 
-  return { starsEarned };
+  return { starsEarned, runId: insertedRun?.id || null };
 }
 
 module.exports = { getOrCreatePlayer, applyRunStats, checkPlayerGuild };
