@@ -11,7 +11,7 @@
 const LIMITS = {
   MAX_AVG_SPEED: 230,          // km/h (Loose cap to allow for downhill/bugs)
   MAX_DISTANCE_PER_RUN: 1600,  // km
-  MAX_INCOME_PER_RUN: 60000,  // game currency per run
+  MAX_INCOME_PER_RUN: 80000,  // game currency per run
   MAX_INCOME_PER_KM: 120,     // game currency per km
 };
 
