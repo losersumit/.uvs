@@ -391,6 +391,12 @@ client.on("guildCreate", async (guild) => {
 // ─── INTERACTION HANDLER ───
 client.on("interactionCreate", async (interaction) => {
 
+  // ─── Mirror Approval / Rejection Buttons ───
+  if (interaction.isButton() && (interaction.customId.startsWith("approve_rejected:") || interaction.customId.startsWith("reject_rejected:"))) {
+    const { handleApprovalButton } = require("./src/stats_system/screenshotListener");
+    return handleApprovalButton(interaction);
+  }
+
   // ─── Slash Commands ───
   if (interaction.isChatInputCommand()) {
     if (!interaction.guild) {

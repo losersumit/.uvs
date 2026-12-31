@@ -23,7 +23,12 @@ function buildApproveButtonRow(authorId, guildId, ocrResult = null) {
       .setCustomId(`approve_rejected:${authorId}:${guildId}:${km}:${time}:${income}`)
       .setLabel("Approve")
       .setStyle(ButtonStyle.Success)
-      .setEmoji("✅")
+      .setEmoji("✅"),
+    new ButtonBuilder()
+      .setCustomId(`reject_rejected:${authorId}:${guildId}`)
+      .setLabel("Reject")
+      .setStyle(ButtonStyle.Danger)
+      .setEmoji("❌")
   );
 }
 const { addUnbCash } = require("./unbService");
@@ -108,6 +113,9 @@ function getErrorCodeForError(err) {
   }
   if (msg.includes("Remove penalties button is disabled")) {
     return "210";
+  }
+  if (msg.includes("Duplicate job-data fingerprint")) {
+    return "211";
   }
   
   return null; // System / API temporary errors are queued for retry instead of sending code 301
@@ -333,28 +341,37 @@ function registerScreenshotListener(client) {
         throw new Error("Remove penalties button is disabled. Please submit a valid job log.");
       }
 
-      // 4️⃣ Job-Data Fingerprinting (approve, but warn suspicious channel if duplicate or AI-edited)
+      // 4️⃣ Job-Data Fingerprinting (reject if duplicate, warn suspicious channel if AI-edited or unusual filename)
       const fpRaw = `${ocrResult.distance_km}|${ocrResult.time_minutes}|${ocrResult.fuel_consumed || 0}|${ocrResult.time_penalty || 0}|${ocrResult.damage_penalty || 0}|${ocrResult.income}`;
       const jobFingerprint = crypto.createHash("sha256").update(fpRaw).digest("hex");
       ocrResult.job_fingerprint = jobFingerprint;
 
+      let fpMatch = null;
       try {
-        const { data: fpMatch } = await supabase
+        const { data } = await supabase
           .from("runs")
           .select("id, player_id, created_at")
           .eq("job_fingerprint", jobFingerprint)
           .limit(1)
           .maybeSingle();
+        fpMatch = data;
+      } catch (fpErr) {
+        console.warn("[Fingerprint] Check failed:", fpErr.message);
+      }
 
+      if (fpMatch) {
+        throw new Error(`Duplicate job-data fingerprint (matches run #${fpMatch.id})`);
+      }
+
+      try {
         const firstAttachmentName = message.attachments.first()?.name || "";
         const lowerName = firstAttachmentName.toLowerCase();
         const nonScreenshotName = !lowerName.includes("screenshot") && !lowerName.startsWith("truckers_of_europe_3");
 
-        if (fpMatch || ocrResult.ai_edited_suspicion || nonScreenshotName) {
+        if (ocrResult.ai_edited_suspicion || nonScreenshotName) {
           const warnChannel = await client.channels.fetch(SUSPICIOUS_REPORTS_CHANNEL_ID).catch(() => null);
           if (warnChannel) {
             const reasons = [];
-            if (fpMatch) reasons.push(`Duplicate job-data fingerprint (matches run \`#${fpMatch.id}\`)`);
             if (ocrResult.ai_edited_suspicion) reasons.push("Possible AI-edited or pasted numbers detected by Vision");
             if (nonScreenshotName) reasons.push(`Unusual filename (\`${firstAttachmentName || "unknown"}\` does not start with \`Screenshot\`)`);
 
@@ -511,4 +528,94 @@ function registerScreenshotListener(client) {
   });
 }
 
-module.exports = { registerScreenshotListener };
+async function handleApprovalButton(interaction) {
+  const { isOwner } = require("../owner");
+  if (!isOwner(interaction.user.id)) {
+    return interaction.reply({ content: "❌ Permission denied.", ephemeral: true });
+  }
+
+  const parts = interaction.customId.split(":");
+  const action = parts[0];
+
+  if (action === "reject_rejected") {
+    await interaction.deferUpdate();
+    try {
+      const embed = EmbedBuilder.from(interaction.message.embeds[0]);
+      const firstAttachment = interaction.message.attachments.first();
+      if (firstAttachment) {
+        embed.setImage(`attachment://${firstAttachment.name}`);
+      }
+      embed.setDescription((embed.data.description || "") + `\n\n❌ Manually Rejected by <@${interaction.user.id}>`);
+      await interaction.message.edit({ embeds: [embed], components: [] });
+    } catch (err) {
+      console.error("[ManualReject] Failed to update mirror message:", err);
+    }
+    return;
+  }
+
+  if (action === "approve_rejected") {
+    await interaction.deferUpdate();
+    const [, authorId, guildId, kmStr, timeStr, incomeStr] = parts;
+    const ocrResult = {
+      distance_km: Number(kmStr) || 0,
+      time_minutes: Number(timeStr) || 0,
+      income: Number(incomeStr) || 0,
+    };
+
+    try {
+      const user = await interaction.client.users.fetch(authorId).catch(() => null);
+      const player = await getOrCreatePlayer(
+        authorId,
+        user?.username || "unknown",
+        user?.globalName || user?.username || "unknown",
+        guildId
+      );
+
+      const { starsEarned, runId } = await applyRunStats(player.id, ocrResult, interaction.client);
+      const guildConfig = await getGuildConfig(guildId);
+
+      if (guildConfig.enable_unb_economy && ocrResult.income > 0) {
+        addUnbCash(guildId, authorId, ocrResult.income, "UVS Job Log Payout (Manual Approval)").catch(err => {
+          console.error("[UNB_HOOK_ERROR] Failed to trigger UNB cash add:", err);
+        });
+      }
+
+      // Update original job log message reactions
+      const desc = interaction.message.embeds[0]?.description || "";
+      const urlMatch = desc.match(/https:\/\/discord\.com\/channels\/\d+\/(\d+)\/(\d+)/);
+      if (urlMatch) {
+        const [, origChannelId, origMessageId] = urlMatch;
+        const origChannel = await interaction.client.channels.fetch(origChannelId).catch(() => null);
+        const origMsg = origChannel ? await origChannel.messages.fetch(origMessageId).catch(() => null) : null;
+        if (origMsg) {
+          await origMsg.reactions.removeAll().catch(async () => {
+            for (const reaction of origMsg.reactions.cache.values()) {
+              await reaction.users.remove(interaction.client.user.id).catch(() => {});
+            }
+          });
+          await origMsg.react("1530697317697585153").catch(() => {}); // <a:green_tick:1530697317697585153>
+          if (starsEarned >= 1) await origMsg.react(guildConfig.star_1_emoji).catch(() => {});
+          if (starsEarned >= 2) await origMsg.react(guildConfig.star_2_emoji).catch(() => {});
+          if (starsEarned >= 3) await origMsg.react(guildConfig.star_3_emoji).catch(() => {});
+        }
+      }
+
+      // Update mirror embed
+      const embed = EmbedBuilder.from(interaction.message.embeds[0]);
+      const firstAttachment = interaction.message.attachments.first();
+      if (firstAttachment) {
+        embed.setImage(`attachment://${firstAttachment.name}`);
+      }
+      embed.setDescription(desc + `\n\n<a:green_tick:1530697317697585153> Manually Approved by <@${interaction.user.id}>`);
+      if (runId) {
+        embed.setFooter({ text: `User ID: ${authorId} | Sr. No: ${runId}` });
+      }
+      await interaction.message.edit({ embeds: [embed], components: [] });
+    } catch (err) {
+      console.error("[ManualApprove] Failed to approve rejected run:", err);
+      await interaction.followUp({ content: `❌ Failed to approve run: ${err.message}`, ephemeral: true }).catch(() => {});
+    }
+  }
+}
+
+module.exports = { registerScreenshotListener, handleApprovalButton };

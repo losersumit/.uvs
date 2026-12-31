@@ -22,7 +22,8 @@ async function execute(interaction) {
       { name: "206 - Speed Limit Exceeded", value: "Average run speed is physically impossible (> 180 km/h).", inline: false },
       { name: "207 - Income Limit Exceeded", value: "Run income exceeds the maximum cap per run.", inline: false },
       { name: "208 - Income Per KM Exceeded", value: "Income per km exceeds the allowed limit (120/km).", inline: false },
-      { name: "209 - Level Regression", value: "The screenshot shows a lower career level than what is stored in the database.", inline: false }
+      { name: "209 - Level Regression", value: "The screenshot shows a lower career level than what is stored in the database.", inline: false },
+      { name: "211 - Duplicate Job-Data Fingerprint", value: "A run with identical distance, time, fuel, penalties, and income already exists.", inline: false }
     ],
     footer: {
       text: "NMC Bot Owner Tools"
